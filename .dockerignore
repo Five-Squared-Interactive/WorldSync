@@ -1,0 +1,9 @@
+# The image compiles the engine itself; nothing built or installed on the host
+# goes in, which is the whole point of having an image.
+node_modules
+dist
+.turbo
+# Evidence, never a dependency — and 1 MB the runtime has no use for.
+legacy
+tests
+*.md

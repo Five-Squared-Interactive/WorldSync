@@ -1,26 +1,59 @@
 {
-  "author": {
-    "name": "Dylan Baker"
-  },
-  "name": "@fivesquaredinteractive/vos-synchronization",
-  "description": "VOS Synchronization Service.",
-  "keywords": [
-    "VOS",
-    "Synchronization"
-  ],
-  "version": "1.2.0",
-  "main": "vossynchronizationservice.js",
+  "name": "@fivesqd/worldsync",
+  "version": "3.0.0",
   "license": "MIT",
-  "dependencies": {
-    "mqtt": "latest",
-    "prompt-sync": "^4.1.6",
-    "prompt-sync-history": "latest",
-    "uuid": "latest"
-  },
-  "engines": {
-    "node": ">=6.0"
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./client": {
+      "types": "./dist/src/client.d.ts",
+      "default": "./dist/src/client.js"
+    },
+    "./hosts/instance": {
+      "types": "./dist/hosts/instance.d.ts",
+      "default": "./dist/hosts/instance.js"
+    },
+    "./hosts/rendezvous": {
+      "types": "./dist/hosts/rendezvous.d.ts",
+      "default": "./dist/hosts/rendezvous.js"
+    }
   },
   "bin": {
-    "vos-synchronization": "./vossynchronizationservice.js"
+    "worldsync-instance": "./bin/instance.mjs",
+    "worldsync-rendezvous": "./bin/rendezvous.mjs"
+  },
+  "files": [
+    "dist",
+    "bin"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc --noEmit && vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "ws": "^8.21.3"
+  },
+  "peerDependenciesMeta": {
+    "ws": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "vitest": "^2.1.0",
+    "better-sqlite3": "^12.2.0",
+    "mqtt": "^5.3.0",
+    "uuid": "^9.0.0",
+    "aedes": "^1.1.1",
+    "@types/better-sqlite3": "^7.6.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^6.0.3",
+    "ws": "^8.21.3",
+    "@types/ws": "^8.18.1"
   }
 }
