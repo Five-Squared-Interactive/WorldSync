@@ -74,7 +74,22 @@ export interface InstanceHostOptions {
   readonly log?: (line: string) => void;
   /** How many ordered ops to keep in memory for a late joiner. Bounded; oldest dropped. */
   readonly opWindow?: number;
+  /**
+   * How often each connection that can be pinged is, in ms; one that has not answered by the next ping is ended,
+   * which is its member leaving. Default: DEFAULT_KEEPALIVE_MS. A room held in a tab, whose connections are data
+   * channels with no ping, is never looked at: its members watch their own connections.
+   */
+  readonly keepaliveMs?: number;
+  /** The interval seam for that check. Default: setInterval. */
+  readonly intervals?: { set(fn: () => void, everyMs: number): unknown; clear(handle: unknown): void };
 }
+
+/**
+ * How often a standing room pings its members' connections. A phone that loses its network, or whose browser is
+ * closed, never closes its connection; without this its member would stay in the roster for ever, drawn where it
+ * stood and counted against the room's cap. With it, a dead member is gone within two intervals.
+ */
+export const DEFAULT_KEEPALIVE_MS = 15_000;
 
 export interface InstanceHost {
   /** Close every socket, cancel every timer. The process may then exit. */
@@ -204,6 +219,48 @@ export function createInstanceHost(options: InstanceHostOptions): InstanceHost {
     }
   };
 
+  // The dead-connection check (DEFAULT_KEEPALIVE_MS): armed with the first connection that can be pinged.
+  type Pingable = SocketLike & { ping(): void; terminate(): void; on(event: "pong", handler: () => void): unknown };
+  const pingable = (socket: SocketLike): socket is Pingable =>
+    typeof (socket as Partial<Pingable>).ping === "function" && typeof (socket as Partial<Pingable>).terminate === "function";
+  const intervals = options.intervals ?? {
+    set: (fn: () => void, everyMs: number): unknown => setInterval(fn, everyMs),
+    clear: (handle: unknown): void => clearInterval(handle as ReturnType<typeof setInterval>),
+  };
+  /** attachment → it was pinged and has not answered since */
+  const unanswered = new Map<string, boolean>();
+  let keepalive: unknown;
+  const watch = (attachment: string, socket: SocketLike): void => {
+    if (!pingable(socket)) return;
+    unanswered.set(attachment, false);
+    socket.on("pong", () => {
+      if (unanswered.has(attachment)) unanswered.set(attachment, false);
+    });
+    keepalive ??= intervals.set(() => {
+      for (const [id, waiting] of [...unanswered]) {
+        const s = sockets.get(id);
+        if (s === undefined || !pingable(s)) {
+          unanswered.delete(id);
+          continue;
+        }
+        try {
+          if (waiting) {
+            log(`${id} answered no ping; its connection is ended`);
+            s.terminate();
+            // A socket that does not say it closed is let go all the same.
+            if (sockets.delete(id)) perform(authority.detach(id));
+            unanswered.delete(id);
+            continue;
+          }
+          unanswered.set(id, true);
+          s.ping();
+        } catch {
+          /* a socket mid-close; its close event detaches it */
+        }
+      }
+    }, options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS);
+  };
+
   options.server.on("connection", (socket) => {
     if (closed) {
       socket.close(1001, "closing");
@@ -212,6 +269,7 @@ export function createInstanceHost(options: InstanceHostOptions): InstanceHost {
     const attachment = `a${(next += 1)}`;
     sockets.set(attachment, socket);
     log(`${attachment} connected`);
+    watch(attachment, socket);
 
     socket.on("message", (data) => {
       if (!sockets.has(attachment)) return;
@@ -236,6 +294,8 @@ export function createInstanceHost(options: InstanceHostOptions): InstanceHost {
       closed = true;
       for (const handle of armed.values()) timers.clear(handle);
       armed.clear();
+      if (keepalive !== undefined) intervals.clear(keepalive);
+      unanswered.clear();
       for (const [attachment, socket] of sockets) {
         sockets.delete(attachment);
         try {

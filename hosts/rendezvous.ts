@@ -33,8 +33,24 @@ export interface IntervalSource {
  * CloudFront, at 600 s); the rendezvous then forgets the holder, and the next
  * visitor opens a second room. A ping well inside that limit keeps the
  * connection counted as active.
+ *
+ * The ping is also how a dead connection is found. A phone whose browser was
+ * closed, or that lost its network, never says it is gone, and a holder that
+ * is never let go keeps its room from everyone who comes after. So an
+ * attachment that has not answered one ping by the time of the next is ended,
+ * which is its leaving: a dead holder frees its room within two intervals.
  */
-export const DEFAULT_KEEPALIVE_MS = 30_000;
+export const DEFAULT_KEEPALIVE_MS = 15_000;
+
+/**
+ * How long a holder has to answer an offer the rendezvous passed to it. A
+ * page that is suspended (a phone's tab in the background) keeps its
+ * connection, and its browser answers pings for it, but its script answers
+ * nothing; a page that is running answers an offer in well under a second.
+ */
+export const DEFAULT_ANSWER_TIMEOUT_MS = 5_000;
+/** How often the rendezvous looks for an offer left unanswered. */
+export const DEFAULT_ANSWER_CHECK_MS = 1_000;
 
 const defaultIntervals: IntervalSource = {
   set: (fn, everyMs) => setInterval(fn, everyMs),
@@ -72,6 +88,12 @@ export interface RendezvousOptions {
   readonly isPrivate?: (session: string) => boolean;
   /** How often a private session's members are asked about again. Default: DEFAULT_READMIT_MS. */
   readonly readmitMs?: number;
+  /** How long a holder has to answer an offer passed to it. Default: DEFAULT_ANSWER_TIMEOUT_MS. */
+  readonly answerTimeoutMs?: number;
+  /** How often unanswered offers are looked for. Default: DEFAULT_ANSWER_CHECK_MS. */
+  readonly answerCheckMs?: number;
+  /** The clock unanswered offers are timed on. Default: Date.now. */
+  readonly now?: () => number;
 }
 
 /** How often a private session's members are asked about again: also the most a removed member stays. */
@@ -99,6 +121,10 @@ interface Attachment {
   private?: boolean;
   /** A re-check is under way: the next interval does not ask again until it answers. */
   rechecking?: boolean;
+  /** It was pinged and has not answered since. */
+  unanswered?: boolean;
+  /** For a joiner: when its first offer was passed to its authority, until that authority answers it. */
+  offeredAt?: number | null;
 }
 
 /** A `ws` payload as text, without assuming Node's Buffer exists. */
@@ -114,6 +140,8 @@ export function createRendezvous(options: RendezvousOptions): Rendezvous {
   const nonce = options.nonce ?? (() => globalThis.crypto.randomUUID());
   const log = options.log ?? (() => undefined);
   const intervals = options.timers ?? defaultIntervals;
+  const now = options.now ?? (() => Date.now());
+  const answerTimeoutMs = options.answerTimeoutMs ?? DEFAULT_ANSWER_TIMEOUT_MS;
 
   /** handle → attachment */
   const attachments = new Map<string, Attachment>();
@@ -214,7 +242,42 @@ export function createRendezvous(options: RendezvousOptions): Rendezvous {
     const joinerToAuthority = from.authority === to.handle;
     const authorityToJoiner = to.authority === from.handle && holders.get(from.session) === from.handle;
     if (!joinerToAuthority && !authorityToJoiner) return;
+    // A joiner's first offer starts the holder's time to answer; any answer from the holder to it ends it for good.
+    if (joinerToAuthority && type === "signal/offer" && from.offeredAt === undefined) from.offeredAt = now();
+    if (authorityToJoiner && type === "signal/answer") to.offeredAt = null;
     send(to, type, { ...body, from: from.handle });
+  };
+
+  /**
+   * A holder that was passed an offer and has not answered it in time is not running: it is let go, and so is
+   * every joiner waiting on it, so they attach again at once and the first of them holds (§4.2.1, Departure).
+   */
+  const letGoOfSilentHolders = (): void => {
+    const at = now();
+    const silent = new Set<string>();
+    for (const a of attachments.values()) {
+      if (typeof a.offeredAt !== "number" || a.authority === null || a.session === null) continue;
+      if (at - a.offeredAt < answerTimeoutMs) continue;
+      if (holders.get(a.session) === a.authority) silent.add(a.authority);
+      else a.offeredAt = null; // its authority already left; its own close or re-attach settles it
+    }
+    for (const handle of silent) {
+      const holder = attachments.get(handle);
+      if (holder === undefined) continue;
+      log(`${handle} did not answer an offer in ${answerTimeoutMs} ms; ${holder.session} is let go`);
+      const waiting = [...attachments.values()].filter((a) => a.authority === handle);
+      end(holder, 4001, "the holder did not answer an offer");
+      for (const a of waiting) end(a, 1012, "the room's holder is gone; attach again");
+    }
+  };
+  const end = (a: Attachment, code: number, reason: string): void => {
+    try {
+      a.socket.close(code, reason);
+    } catch {
+      /* already gone */
+    }
+    // A socket that does not say it closed is forgotten all the same.
+    detach(a);
   };
 
   const detach = (a: Attachment): void => {
@@ -269,15 +332,27 @@ export function createRendezvous(options: RendezvousOptions): Rendezvous {
 
   // A WebSocket ping on every attachment: `ws` sockets expose `ping()`, and
   // browsers answer it themselves. A socket shape without one is left alone.
+  // One that has not answered the ping before is a dead connection, and is ended (a socket that can be: `ws`
+  // sockets expose `terminate()` and say `pong`).
   const keepalive = intervals.set(() => {
-    for (const a of attachments.values()) {
+    for (const a of [...attachments.values()]) {
+      const socket = a.socket as SocketLike & { ping?: () => void; terminate?: () => void };
       try {
-        (a.socket as SocketLike & { ping?: () => void }).ping?.();
+        if (a.unanswered && typeof socket.terminate === "function") {
+          log(`${a.handle} answered no ping; its connection is ended`);
+          socket.terminate();
+          detach(a);
+          continue;
+        }
+        if (typeof socket.ping !== "function") continue;
+        a.unanswered = true;
+        socket.ping();
       } catch {
         /* a socket mid-close; its close event detaches it */
       }
     }
   }, options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS);
+  const answerCheck = intervals.set(letGoOfSilentHolders, options.answerCheckMs ?? DEFAULT_ANSWER_CHECK_MS);
 
   options.server.on("connection", (socket) => {
     const a: Attachment = { socket, handle: nonce(), session: null, authority: null };
@@ -293,12 +368,16 @@ export function createRendezvous(options: RendezvousOptions): Rendezvous {
       // the signal family and nothing else).
     });
     socket.on("close", () => detach(a));
+    (socket as unknown as { on(event: "pong", handler: () => void): unknown }).on("pong", () => {
+      a.unanswered = false;
+    });
   });
 
   return {
     stats: () => ({ attachments: attachments.size, sessions: counts.size }),
     close() {
       intervals.clear(keepalive);
+      intervals.clear(answerCheck);
       if (readmit !== undefined) intervals.clear(readmit);
       for (const a of [...attachments.values()]) {
         try {

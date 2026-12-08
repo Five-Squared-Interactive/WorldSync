@@ -366,3 +366,103 @@ describe("the instance host over a real WebSocket server", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }, 15_000);
 });
+
+// A standing room is told a member left only when its connection closes. A phone that loses its network, or whose
+// browser is closed, never closes it: without a check that member stays in the roster for ever, drawn where it
+// stood and counted against the room's cap.
+describe("a member whose connection is dead (#1058)", () => {
+  class LiveSocket extends FakeSocket {
+    pings = 0;
+    terminated = false;
+    answers = true;
+    private pongs: Array<() => void> = [];
+    override on(event: string, handler: (...args: never[]) => void): void {
+      if (event === "pong") this.pongs.push(handler as () => void);
+      else (FakeSocket.prototype.on as (e: string, h: unknown) => void).call(this, event, handler);
+    }
+    ping(): void {
+      this.pings += 1;
+      if (this.answers) for (const h of this.pongs) h();
+    }
+    terminate(): void {
+      this.terminated = true;
+      this.close(1006);
+    }
+  }
+  class LiveServer implements ServerLike {
+    private handler: ((s: SocketLike) => void) | null = null;
+    on(_event: "connection", handler: (socket: SocketLike) => void): void {
+      this.handler = handler;
+    }
+    connect(): LiveSocket {
+      const s = new LiveSocket();
+      this.handler?.(s as unknown as SocketLike);
+      return s;
+    }
+  }
+  function beats() {
+    const armed: Array<{ fn: () => void; ms: number; live: boolean }> = [];
+    return {
+      intervals: {
+        set: (fn: () => void, ms: number) => {
+          const t = { fn, ms, live: true };
+          armed.push(t);
+          return t;
+        },
+        clear: (h: unknown) => void ((h as { live: boolean }).live = false),
+      },
+      beat: () => armed.filter((t) => t.live).forEach((t) => t.fn()),
+      armed,
+    };
+  }
+
+  it("answers no ping: it is ended at the next, leaves the roster, and the others are told", () => {
+    const server = new LiveServer();
+    const b = beats();
+    const { host } = structuralHost(server, { intervals: b.intervals });
+    const ann = server.connect();
+    ann.receive(hello("public", "ann"));
+    const bo = server.connect();
+    bo.receive(hello("public", "bo"));
+    const tags = (): string[] => host.roster().map((m) => m.tag ?? "").filter((t) => t !== "");
+    expect(tags()).toEqual(["ann", "bo"]);
+    bo.answers = false;
+    b.beat();
+    expect(bo.terminated).toBe(false);
+    b.beat();
+    expect(bo.terminated).toBe(true);
+    expect(tags()).toEqual(["ann"]);
+    expect(host.connections()).toBe(1);
+    expect(ann.terminated).toBe(false);
+  });
+
+  it("a member that answers stays, however long", () => {
+    const server = new LiveServer();
+    const b = beats();
+    const { host } = structuralHost(server, { intervals: b.intervals });
+    const ann = server.connect();
+    ann.receive(hello("public", "ann"));
+    for (let i = 0; i < 50; i += 1) b.beat();
+    expect(ann.terminated).toBe(false);
+    expect(ann.pings).toBe(50);
+    expect(host.roster().some((m) => m.tag === "ann")).toBe(true);
+  });
+
+  it("looks every 15 s by default, so a dead member is gone within half a minute, and stops looking when the room closes", () => {
+    const server = new LiveServer();
+    const b = beats();
+    const { host } = structuralHost(server, { intervals: b.intervals });
+    server.connect();
+    expect(b.armed.map((t) => t.ms)).toEqual([15_000]);
+    host.close();
+    expect(b.armed.every((t) => !t.live)).toBe(true);
+  });
+
+  it("a room whose connections cannot be pinged (one held in a tab, over data channels) is not looked at", () => {
+    const server = new FakeServer();
+    const b = beats();
+    structuralHost(server, { intervals: b.intervals });
+    server.connect();
+    expect(b.armed).toEqual([]);
+  });
+});

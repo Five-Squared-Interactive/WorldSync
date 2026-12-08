@@ -314,7 +314,8 @@ describe("staying admitted: a private session asks again, and tells the authorit
     const server = new FakeServer();
     const armed: number[] = [];
     createRendezvous({ server, timers: { set: (_fn, ms) => armed.push(ms), clear: () => undefined }, admit: async () => true });
-    expect(armed).toEqual([30_000]);
+    // The keepalive and the look for unanswered offers, and no re-check (which would be at DEFAULT_READMIT_MS).
+    expect(armed).toEqual([15_000, 1_000]);
   });
 });
 
@@ -534,5 +535,139 @@ describe("keepalive (#404, measured live)", () => {
     createRendezvous({ server, timers: t });
     const ms = t.armed[0]?.ms ?? Infinity;
     expect(ms).toBeLessThanOrEqual(60_000);
+  });
+});
+
+// A holder that is gone without saying so (measured live: one visitor held a room for hours after its
+// browser was swiped away, and every later visitor was sent to it). Two ways of being gone: the connection is
+// dead, so no ping is answered; or the page is frozen and its browser still answers pings, so only a question the
+// page itself must answer shows it.
+describe("a holder that is gone without saying so", () => {
+  class LiveSocket extends FakeSocket {
+    pings = 0;
+    terminated = false;
+    /** Whether this socket's far end answers a ping. */
+    answers = true;
+    ping(): void {
+      this.pings += 1;
+      if (this.answers) this.pong();
+    }
+    pong(): void {
+      (this as unknown as { emit(event: string): void }).emit("pong");
+    }
+    terminate(): void {
+      this.terminated = true;
+      this.drop();
+    }
+  }
+  class LiveServer implements ServerLike {
+    private handler: ((s: SocketLike) => void) | null = null;
+    on(_event: "connection", handler: (socket: SocketLike) => void): void {
+      this.handler = handler;
+    }
+    connect(): LiveSocket {
+      const s = new LiveSocket();
+      this.handler?.(s);
+      return s;
+    }
+  }
+  function world() {
+    const armed: Array<{ fn: () => void; ms: number; live: boolean }> = [];
+    const timers = {
+      set: (fn: () => void, ms: number) => {
+        const t = { fn, ms, live: true };
+        armed.push(t);
+        return t;
+      },
+      clear: (h: unknown) => {
+        (h as { live: boolean }).live = false;
+      },
+    };
+    let at = 0;
+    const server = new LiveServer();
+    let n = 0;
+    const lines: string[] = [];
+    const rv = createRendezvous({ server, timers, nonce: () => `h${(n += 1)}`, now: () => at, log: (l) => void lines.push(l) });
+    /** Move the clock on and fire every interval that is due at least once in that time. */
+    const pass = (ms: number): void => {
+      at += ms;
+      armed.filter((t) => t.live && t.ms <= ms).forEach((t) => t.fn());
+    };
+    const join = (session = "room"): { s: LiveSocket; reply: Envelope } => {
+      const s = server.connect();
+      s.receive(hello(session));
+      return { s, reply: s.last()! };
+    };
+    return { server, rv, pass, join, lines, armed };
+  }
+
+  it("a holder whose connection is dead answers no ping: it is let go, and the next visitor holds", () => {
+    const w = world();
+    const holder = w.join();
+    expect(holder.reply.type).toBe("rendezvous/hold");
+    holder.s.answers = false;
+    w.pass(15_000); // pinged, no answer
+    expect(holder.s.terminated).toBe(false);
+    w.pass(15_000); // the ping before went unanswered
+    expect(holder.s.terminated).toBe(true);
+    expect(w.lines.some((l) => /h1 left; room has no authority/.test(l))).toBe(true);
+    expect(w.join().reply.type).toBe("rendezvous/hold");
+  });
+
+  it("an attachment that answers its pings is kept, however long it stays", () => {
+    const w = world();
+    const holder = w.join();
+    for (let i = 0; i < 20; i += 1) w.pass(15_000);
+    expect(holder.s.terminated).toBe(false);
+    expect(w.join().reply.type).toBe("rendezvous/join");
+  });
+
+  it("the default interval lets a dead holder go within half a minute", () => {
+    const w = world();
+    expect(Math.min(...w.armed.map((t) => t.ms).filter((ms) => ms >= 5_000))).toBeLessThanOrEqual(15_000);
+  });
+
+  it("a holder whose page is frozen answers pings and not an offer: it is closed, and so is the joiner waiting on it, and the next visitor holds", () => {
+    const w = world();
+    const holder = w.join();
+    const joiner = w.join();
+    expect(joiner.reply.type).toBe("rendezvous/join");
+    joiner.s.receive(frame("signal/offer", { to: "h1", sdp: "v=0 offer" }));
+    expect(holder.s.last()?.type).toBe("signal/offer");
+    w.pass(4_000);
+    expect(holder.s.closed).toBeNull();
+    w.pass(1_000);
+    // Five seconds with no answer from a page that had only to answer.
+    expect(holder.s.closed).not.toBeNull();
+    expect(joiner.s.closed).not.toBeNull();
+    expect(w.lines.some((l) => /h1 did not answer an offer/.test(l))).toBe(true);
+    const next = w.join();
+    expect(next.reply.type).toBe("rendezvous/hold");
+    // The one that held is told nothing more, and holds nothing.
+    expect(w.rv.stats()).toEqual({ attachments: 1, sessions: 1 });
+  });
+
+  it("a holder that answers the offer is left alone, whatever becomes of the path afterwards", () => {
+    const w = world();
+    const holder = w.join();
+    const joiner = w.join();
+    joiner.s.receive(frame("signal/offer", { to: "h1", sdp: "v=0 offer" }));
+    w.pass(2_000);
+    holder.s.receive(frame("signal/answer", { to: "h2", sdp: "v=0 answer" }));
+    for (let i = 0; i < 10; i += 1) w.pass(5_000);
+    expect(holder.s.closed).toBeNull();
+    expect(joiner.s.closed).toBeNull();
+    expect(w.join().reply.type).toBe("rendezvous/join");
+  });
+
+  it("a joiner that leaves before it is answered is not held against the holder", () => {
+    const w = world();
+    const holder = w.join();
+    const joiner = w.join();
+    joiner.s.receive(frame("signal/offer", { to: "h1", sdp: "v=0 offer" }));
+    w.pass(1_000);
+    joiner.s.drop();
+    for (let i = 0; i < 4; i += 1) w.pass(5_000);
+    expect(holder.s.closed).toBeNull();
   });
 });
